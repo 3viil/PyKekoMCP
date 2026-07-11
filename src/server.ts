@@ -206,5 +206,191 @@ server.tool(
     ok(await invoke("declareCovalentLink", [sgCid, cbCid, linkId, molNo, download ?? true]))
 );
 
+// ============================================================================
+// PyKeko v0.3.x verbs — selection algebra, interactions, symmetry, saved
+// selections, PyMOL/session/refmac. Previously callable only through
+// `moorhen_eval`; wrapped here for typed schemas + first-class discovery.
+// ============================================================================
+
+server.tool(
+  "moorhen_run_pymol",
+  "Run a PyMOL-syntax script through PyKeko's in-app translator (same code path as the Interactive Scripting modal in PyMOL mode). Multi-line scripts and `;`-joined commands both work. Supports colour rules, show/hide, selection algebra as arguments, saved selections by name. Returns { ok, error? }.",
+  { script: z.string().describe("PyMOL script (single line or multi-line). Example: `color red, resn 6ZN; show sticks, byres polymer within 5 of resn 6ZN`") },
+  async ({ script }) => ok(await invoke("runPymol", [script]))
+);
+
+server.tool(
+  "moorhen_run_js",
+  "Run a JavaScript script (multi-statement supported) through the same code path as `moorhen_eval`. Kept separate so callers can distinguish 'user is scripting the app' from 'user is introspecting state'. Returns the same summary shape as moorhen_eval.",
+  { script: z.string().describe("JavaScript source. `await` is supported.") },
+  async ({ script }) => {
+    const r: any = await invoke("runJs", [script]);
+    if (!r?.ok) return ok({ kind: "error", error: r?.error || "unknown error" });
+    return ok({ kind: r.kind, repr: r.repr });
+  }
+);
+
+server.tool(
+  "moorhen_evaluate_selection",
+  "Evaluate a selection-algebra expression against loaded molecules. Grammar: chain/resi/resn/name/elem, byres/byobj, within R of, saved-name references, and/or/not/parens, chemical class predicates (polymer/organic/solvent/water/metals/hydro/protein/nucleic). Returns { ok, count, cids } — count is atom-level, cids is coalesced residue-level for scripting.",
+  {
+    expression: z.string().describe("Selection expression, e.g. `byres polymer within 5 of resn 6ZN` or `chain A and resi 100-200 and elem C`"),
+    savedSelections: z.record(z.string()).optional().describe("Override the app's saved-selection map. Default: use the app's current saved selections."),
+  },
+  async ({ expression, savedSelections }) => ok(await invoke("evaluateSelection", [expression, savedSelections]))
+);
+
+server.tool(
+  "moorhen_set_selection",
+  "Persist a named selection (like PyMOL's `select`). Overwrites if the name already exists. Name must match `[A-Za-z_][A-Za-z0-9_]*`. Expression is validated by parsing + evaluating against the current saved-selection map (so references to other saved names resolve).",
+  {
+    name: z.string().describe("Bare identifier — starts with letter/underscore, contains letters/digits/underscore."),
+    expression: z.string().describe("Selection expression to save."),
+    note: z.string().optional().describe("Free-text note attached to the saved selection."),
+  },
+  async ({ name, expression, note }) => ok(await invoke("setSelection", [name, expression, note]))
+);
+
+server.tool(
+  "moorhen_delete_selection",
+  "Remove a named saved selection.",
+  { name: z.string().describe("Saved-selection name to remove.") },
+  async ({ name }) => ok(await invoke("deleteSelection", [name]))
+);
+
+server.tool(
+  "moorhen_list_selections",
+  "Return the current saved-selection map. Shape: { ok, selections: { name → { name, expression, note? } } }.",
+  {},
+  async () => ok(await invoke("listSelections"))
+);
+
+server.tool(
+  "moorhen_show_interactions",
+  "Draw interaction overlays (hydrogen bonds, salt bridges, disulfides, clashes) between atoms of loaded molecules. Optional `selection` restricts detection to atoms matching that selection-algebra expression (e.g. scope to a binding pocket). Returns { ok, counts: { hbond, salt, disulfide, clash } }.",
+  {
+    types: z.array(z.enum(["hbond", "salt", "disulfide", "clash"])).optional().describe("Which interaction types to detect. Default: all four."),
+    selection: z.string().optional().describe("Selection expression scoping the detection (e.g. `byres polymer within 6 of organic`). Default: all atoms."),
+  },
+  async ({ types, selection }) => ok(await invoke("showInteractions", [{ types, selection }]))
+);
+
+server.tool(
+  "moorhen_hide_interactions",
+  "Remove interaction overlays. Pass a subset to hide only some types.",
+  { types: z.array(z.enum(["hbond", "salt", "disulfide", "clash"])).optional() },
+  async ({ types }) => ok(await invoke("hideInteractions", [types]))
+);
+
+server.tool(
+  "moorhen_show_cell",
+  "Draw the unit cell box for the active (or specified) molecule.",
+  { molNo: z.number().optional() },
+  async ({ molNo }) => ok(await invoke("showCell", [molNo]))
+);
+
+server.tool(
+  "moorhen_hide_cell",
+  "Remove the unit-cell box overlay.",
+  {},
+  async () => ok(await invoke("hideCell"))
+);
+
+server.tool(
+  "moorhen_show_symmetry",
+  "Draw sym-mate Cα traces of every spacegroup operator whose transformed model falls within `radius` Å of the rotation centre. Defaults: radius=15 (increase to ~50-100 Å for large cells — e.g. 5L0E's C 1 2 1 has nearest mates ~90 Å away). Returns { ok, spacegroup, matesShown, traceSegments, mates: [...] }.",
+  {
+    radius: z.number().optional().describe("Search radius in Å (default 15)."),
+    molNo: z.number().optional(),
+  },
+  async ({ radius, molNo }) => ok(await invoke("showSymmetry", [{ radius, molNo }]))
+);
+
+server.tool(
+  "moorhen_hide_symmetry",
+  "Remove sym-mate trace overlays.",
+  {},
+  async () => ok(await invoke("hideSymmetry"))
+);
+
+server.tool(
+  "moorhen_get_cell_info",
+  "Return spacegroup name + unit cell parameters {a,b,c,α,β,γ} for the active (or specified) molecule.",
+  { molNo: z.number().optional() },
+  async ({ molNo }) => ok(await invoke("getCellInfo", [molNo]))
+);
+
+server.tool(
+  "moorhen_get_session_blob",
+  "Serialise the current PyKeko session (moleculeData, mapData, viewData, vectorData, overlay2dData, pykekoSavedSelections, pykekoUiState) — the same bytes a `.pykeko` file would contain, decoded to a JSON-safe object. Use for scripted inspection without triggering a native save dialog. `includeAdditionalMapData=false` (default) leaves out raw MTZ payloads for a leaner read.",
+  { includeAdditionalMapData: z.boolean().optional() },
+  async ({ includeAdditionalMapData }) => ok(await invoke("getSessionBlob", [includeAdditionalMapData ?? false]))
+);
+
+server.tool(
+  "moorhen_round_trip_session",
+  "Encode the current session to protobuf bytes and decode them back in-process — proves the save→load round-trip preserves reps, colour rules, saved selections without touching disk. Returns { ok, byteLen, pre, post } with parallel field summaries.",
+  {},
+  async () => ok(await invoke("roundTripSession"))
+);
+
+server.tool(
+  "moorhen_run_refmacat",
+  "Spawn refmac5 to refine a covalent-linked model against an MTZ. Desktop-only (uses the __moorhenControl IPC bridge). Typical use: after moorhen_declare_covalent_link, take savedCifPath + savedLinkCifPath, ask the user for their MTZ, call this. Returns refined model paths + refmac log tail.",
+  {
+    modelCifPath: z.string().describe("Absolute path to the input mmCIF (augmented with _struct_conn)."),
+    mtzPath: z.string().describe("Absolute path to the MTZ."),
+    linkCifPath: z.string().optional().describe("Absolute path to the link CIF (chem_link + mod definitions). Optional; refmac auto-detects covalent bonds via <2Å proximity if omitted, but this often misses the intended link — always pass the link CIF for covalent refinements."),
+    nCycles: z.number().optional().describe("Refinement cycles (default 5)."),
+    outDir: z.string().optional().describe("Output directory (default: dir of modelCifPath)."),
+  },
+  async ({ modelCifPath, mtzPath, linkCifPath, nCycles, outDir }) =>
+    ok(await invoke("runRefmacat", [modelCifPath, mtzPath, linkCifPath, nCycles, outDir]))
+);
+
+server.tool(
+  "moorhen_run_find_ligand",
+  "Spawn CCP4's `findligand` (Coot 0.9 desktop's ligand-fit) to search a map for ligand-shaped density blobs. Replacement for Coot 1.x's WASM `fit_ligand` which returns empty vectors regardless of inputs (v0.2.42 diagnosis). Returns fitted-ligand PDB paths + cluster scores.",
+  {
+    modelPath: z.string().describe("Absolute path to the input protein PDB."),
+    ligandCifPath: z.string().describe("Absolute path to the ligand chem_comp CIF."),
+    mtzPath: z.string().describe("Absolute path to the difference-map MTZ."),
+    outDir: z.string().optional(),
+  },
+  async ({ modelPath, ligandCifPath, mtzPath, outDir }) =>
+    ok(await invoke("runFindLigand", [{ modelPath, ligandCifPath, mtzPath, outDir: outDir ?? null }]))
+);
+
+server.tool(
+  "moorhen_pick_mtz_file",
+  "Open a native MTZ picker dialog. Returns { ok, path } | { canceled } | { ok: false, error }. Pairs with moorhen_run_refmacat / moorhen_run_find_ligand.",
+  {},
+  async () => ok(await invoke("pickMtzFile"))
+);
+
+server.tool(
+  "moorhen_run_shell",
+  "Execute a shell command in PyKeko's active cwd, with ~/.zshrc (or ~/.bashrc) explicitly sourced. Same eval semantics as the in-app REPL's `!` prefix. tty-requiring commands (vim/less/ssh/htop) refused with an 'open Terminal' warning.",
+  { command: z.string().describe("Shell command to run. Interpreted by $SHELL -lc.") },
+  async ({ command }) => ok(await invoke("runShell", [command]))
+);
+
+server.tool(
+  "moorhen_set_env",
+  "Set an environment variable in PyKeko's process. Persists across subsequent shell/refmac/dimple invocations from the app.",
+  {
+    name: z.string(),
+    value: z.string().describe("Value; $VAR expansion runs through a shell subshell first."),
+  },
+  async ({ name, value }) => ok(await invoke("setEnv", [name, value]))
+);
+
+server.tool(
+  "moorhen_cwd_stack",
+  "Return the current pushd/popd directory stack.",
+  {},
+  async () => ok(await invoke("cwdStack"))
+);
+
 const transport = new StdioServerTransport();
 await server.connect(transport);
